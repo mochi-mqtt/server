@@ -915,28 +915,8 @@ func (s *Server) processPublish(cl *Client, pk packets.Packet) error {
 		pk = pkx
 	} else if errors.Is(err, packets.CodeSuccessIgnore) {
 		pk.Ignore = true
-	} else if errors.As(err, new(packets.Code)) {
-		// No ack, do not publish to subscribers. Swallow the error.
-		if pk.FixedHeader.Qos == 0 {
-			return nil
-
-			// qos1&2, client version 5. Send puback or pubrec. Do not publish to subscribers.
-		} else if cl.Properties.ProtocolVersion == 5 {
-			ackType := packets.Puback
-			if pk.FixedHeader.Qos == 2 {
-				ackType = packets.Pubrec
-			}
-			err = cl.WritePacket(s.buildAck(pk.PacketID, ackType, 0, pk.Properties, err.(packets.Code)))
-			if err != nil {
-				return err
-			}
-			return nil
-		}
-		// qos 1&2, client version < 5
-		return s.DisconnectClient(cl, err.(packets.Code)) //  [MQTT-3.3.5-2] https://github.com/mochi-mqtt/server/issues/290#issuecomment-1709193269
 	} else {
-		// error was not a packets.Code, so we return it as is.
-		return err
+		return s.rejectPublish(cl, pk, err)
 	}
 
 	if pk.FixedHeader.Retain { // [MQTT-3.3.1-5] ![MQTT-3.3.1-8]
@@ -980,6 +960,30 @@ func (s *Server) processPublish(cl *Client, pk packets.Packet) error {
 	s.hooks.OnPublished(cl, pk)
 
 	return nil
+}
+
+// rejectPublish refuses a publish that an OnPublish hook returned an error for. The message is
+// not delivered, and the client is told as it is for a failed ACL check: a v5 client gets the
+// reason code in the PUBACK or PUBREC, an older client is disconnected, and a QoS 0 publish is
+// dropped. An error that is not a packets.Code is reported as packets.ErrUnspecifiedError.
+func (s *Server) rejectPublish(cl *Client, pk packets.Packet, err error) error {
+	code := packets.ErrUnspecifiedError
+	errors.As(err, &code)
+
+	if pk.FixedHeader.Qos == 0 || cl.Net.Inline {
+		return nil
+	}
+
+	if cl.Properties.ProtocolVersion != 5 {
+		return s.DisconnectClient(cl, code) // [MQTT-3.3.5-2]
+	}
+
+	ackType := packets.Puback
+	if pk.FixedHeader.Qos == 2 {
+		ackType = packets.Pubrec
+	}
+
+	return cl.WritePacket(s.buildAck(pk.PacketID, ackType, 0, pk.Properties, code))
 }
 
 // retainMessage adds a message to a topic, and if a persistent store is provided,

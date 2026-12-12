@@ -665,3 +665,20 @@ func TestHookBaseStoreSysInfo(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "", v.Version)
 }
+
+type publishedHook struct {
+	HookBase
+	published chan struct{}
+}
+
+func (h *publishedHook) ID() string {
+	return "published"
+}
+
+func (h *publishedHook) Provides(b byte) bool {
+	return b == OnPublished
+}
+
+func (h *publishedHook) OnPublished(cl *Client, pk packets.Packet) {
+	h.published <- struct{}{}
+}
