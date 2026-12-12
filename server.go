@@ -913,16 +913,10 @@ func (s *Server) processPublish(cl *Client, pk packets.Packet) error {
 	pkx, err := s.hooks.OnPublish(cl, pk)
 	if err == nil {
 		pk = pkx
-	} else if errors.Is(err, packets.ErrRejectPacket) {
-		return nil
 	} else if errors.Is(err, packets.CodeSuccessIgnore) {
 		pk.Ignore = true
-	} else if cl.Properties.ProtocolVersion == 5 && pk.FixedHeader.Qos > 0 && errors.As(err, new(packets.Code)) {
-		err = cl.WritePacket(s.buildAck(pk.PacketID, packets.Puback, 0, pk.Properties, err.(packets.Code)))
-		if err != nil {
-			return err
-		}
-		return nil
+	} else {
+		return s.rejectPublish(cl, pk, err)
 	}
 
 	if pk.FixedHeader.Retain { // [MQTT-3.3.1-5] ![MQTT-3.3.1-8]
@@ -966,6 +960,30 @@ func (s *Server) processPublish(cl *Client, pk packets.Packet) error {
 	s.hooks.OnPublished(cl, pk)
 
 	return nil
+}
+
+// rejectPublish refuses a publish that an OnPublish hook returned an error for. The message is
+// not delivered, and the client is told as it is for a failed ACL check: a v5 client gets the
+// reason code in the PUBACK or PUBREC, an older client is disconnected, and a QoS 0 publish is
+// dropped. An error that is not a packets.Code is reported as packets.ErrUnspecifiedError.
+func (s *Server) rejectPublish(cl *Client, pk packets.Packet, err error) error {
+	code := packets.ErrUnspecifiedError
+	errors.As(err, &code)
+
+	if pk.FixedHeader.Qos == 0 || cl.Net.Inline {
+		return nil
+	}
+
+	if cl.Properties.ProtocolVersion != 5 {
+		return s.DisconnectClient(cl, code) // [MQTT-3.3.5-2]
+	}
+
+	ackType := packets.Puback
+	if pk.FixedHeader.Qos == 2 {
+		ackType = packets.Pubrec
+	}
+
+	return cl.WritePacket(s.buildAck(pk.PacketID, ackType, 0, pk.Properties, code))
 }
 
 // retainMessage adds a message to a topic, and if a persistent store is provided,

@@ -7,6 +7,7 @@ package mqtt
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -1739,7 +1740,8 @@ func TestServerProcessPublishACLCheckDeny(t *testing.T) {
 	}
 }
 
-func TestServerProcessPublishOnMessageRecvRejected(t *testing.T) {
+func TestServerProcessPublishOnMessageRecvRejectedQos0(t *testing.T) {
+	// Test that QoS 0 rejections are silently ignored (return nil)
 	s := newServer()
 	require.NotNil(t, s)
 	hook := new(modifiedHookBase)
@@ -1752,8 +1754,212 @@ func TestServerProcessPublishOnMessageRecvRejected(t *testing.T) {
 	_ = s.Serve()
 	defer s.Close()
 	cl, _, _ := newTestClient()
+
+	// QoS 0 rejections should be silently ignored (return nil)
 	err = s.processPublish(cl, *packets.TPacketData[packets.Publish].Get(packets.TPublishBasic).Packet)
-	require.NoError(t, err) // packets rejected silently
+	require.NoError(t, err)
+}
+
+func TestServerProcessPublishOnMessageRecvRejectedQos1(t *testing.T) {
+	s := newServer()
+	require.NotNil(t, s)
+	hook := new(modifiedHookBase)
+	hook.fail = true
+	hook.err = packets.ErrRejectPacket
+
+	err := s.AddHook(hook, nil)
+	require.NoError(t, err)
+
+	_ = s.Serve()
+	defer s.Close()
+	cl, r, w := newTestClient()
+	cl.Properties.ProtocolVersion = 5
+
+	go func() {
+		err := s.processPublish(cl, *packets.TPacketData[packets.Publish].Get(packets.TPublishQos1).Packet)
+		require.NoError(t, err)
+		_ = w.Close()
+	}()
+
+	buf, err := io.ReadAll(r)
+	require.NoError(t, err)
+
+	// Should receive PUBACK with reject reason code 0x83 and reason string
+	expected := []byte{
+		byte(packets.Puback << 4), // packet type
+		22,                        // remaining length
+		0, 7,                      // packet id
+		packets.ErrRejectPacket.Code, // reason code 0x83
+		18,                           // properties length
+		31,                           // reason string property ID
+		0, 15,                        // reason string length
+		'p', 'a', 'c', 'k', 'e', 't', ' ', 'r', 'e', 'j', 'e', 'c', 't', 'e', 'd', // "packet rejected"
+	}
+	require.Equal(t, expected, buf)
+}
+
+func TestServerProcessPublishOnMessageRecvRejectedQos2(t *testing.T) {
+	s := newServer()
+	require.NotNil(t, s)
+	hook := new(modifiedHookBase)
+	hook.fail = true
+	hook.err = packets.ErrRejectPacket
+
+	err := s.AddHook(hook, nil)
+	require.NoError(t, err)
+
+	_ = s.Serve()
+	defer s.Close()
+	cl, r, w := newTestClient()
+	cl.Properties.ProtocolVersion = 5
+
+	go func() {
+		err := s.processPublish(cl, *packets.TPacketData[packets.Publish].Get(packets.TPublishQos2).Packet)
+		require.NoError(t, err)
+		_ = w.Close()
+	}()
+
+	buf, err := io.ReadAll(r)
+	require.NoError(t, err)
+
+	// Should receive PUBREC with reject reason code 0x83 and reason string
+	expected := []byte{
+		byte(packets.Pubrec << 4), // packet type
+		22,                        // remaining length
+		0, 7,                      // packet id
+		packets.ErrRejectPacket.Code, // reason code 0x83
+		18,                           // properties length
+		31,                           // reason string property ID
+		0, 15,                        // reason string length
+		'p', 'a', 'c', 'k', 'e', 't', ' ', 'r', 'e', 'j', 'e', 'c', 't', 'e', 'd', // "packet rejected"
+	}
+	require.Equal(t, expected, buf)
+}
+
+func TestServerProcessPublishOnPublishError(t *testing.T) {
+	pubackUnspecified := []byte{
+		packets.Puback << 4, 24, // Fixed header
+		0, 7, // Packet ID - LSB+MSB
+		packets.ErrUnspecifiedError.Code, // Reason Code
+		20,                               // Properties Length
+		31, 0, 17, 'u', 'n', 's', 'p', 'e', 'c', 'i', 'f', 'i', 'e', 'd',
+		' ', 'e', 'r', 'r', 'o', 'r', // Reason String (31)
+	}
+	pubrecPayloadFormat := append([]byte{}, packets.TPacketData[packets.Puback].Get(packets.TPubackUnexpectedError).RawBytes...)
+	pubrecPayloadFormat[0] = packets.Pubrec << 4
+
+	tt := []struct {
+		name             string
+		protocolVersion  byte
+		hookErr          error
+		pk               packets.Packet
+		expectErr        error
+		expectReponse    []byte
+		expectDisconnect bool
+	}{
+		{
+			name:            "v4_QOS0_code",
+			protocolVersion: 4,
+			hookErr:         packets.ErrPayloadFormatInvalid,
+			pk:              *packets.TPacketData[packets.Publish].Get(packets.TPublishBasic).Packet,
+		},
+		{
+			name:             "v4_QOS1_reject",
+			protocolVersion:  4,
+			hookErr:          packets.ErrRejectPacket,
+			pk:               *packets.TPacketData[packets.Publish].Get(packets.TPublishQos1).Packet,
+			expectErr:        packets.ErrRejectPacket,
+			expectDisconnect: true,
+		},
+		{
+			name:             "v4_QOS2_code",
+			protocolVersion:  4,
+			hookErr:          packets.ErrPayloadFormatInvalid,
+			pk:               *packets.TPacketData[packets.Publish].Get(packets.TPublishQos2).Packet,
+			expectErr:        packets.ErrPayloadFormatInvalid,
+			expectDisconnect: true,
+		},
+		{
+			name:            "v5_QOS0_code",
+			protocolVersion: 5,
+			hookErr:         packets.ErrPayloadFormatInvalid,
+			pk:              *packets.TPacketData[packets.Publish].Get(packets.TPublishBasicMqtt5).Packet,
+		},
+		{
+			name:            "v5_QOS1_wrapped_code",
+			protocolVersion: 5,
+			hookErr:         fmt.Errorf("hook failed: %w", packets.ErrPayloadFormatInvalid),
+			pk:              *packets.TPacketData[packets.Publish].Get(packets.TPublishQos1).Packet,
+			expectReponse:   packets.TPacketData[packets.Puback].Get(packets.TPubackUnexpectedError).RawBytes,
+		},
+		{
+			name:            "v5_QOS2_code",
+			protocolVersion: 5,
+			hookErr:         packets.ErrPayloadFormatInvalid,
+			pk:              *packets.TPacketData[packets.Publish].Get(packets.TPublishQos2).Packet,
+			expectReponse:   pubrecPayloadFormat,
+		},
+		{
+			name:            "v5_QOS1_not_a_code",
+			protocolVersion: 5,
+			hookErr:         errTestHook,
+			pk:              *packets.TPacketData[packets.Publish].Get(packets.TPublishQos1).Packet,
+			expectReponse:   pubackUnspecified,
+		},
+	}
+
+	for _, tx := range tt {
+		t.Run(tx.name, func(t *testing.T) {
+			s := newServer()
+			hook := new(modifiedHookBase)
+			hook.fail = true
+			hook.err = tx.hookErr
+			require.NoError(t, s.AddHook(hook, nil))
+			_ = s.Serve()
+			defer s.Close()
+
+			published := make(chan struct{}, 1)
+			require.NoError(t, s.AddHook(&publishedHook{published: published}, nil))
+
+			cl, r, w := newTestClient()
+			cl.Properties.ProtocolVersion = tx.protocolVersion
+			s.Clients.Add(cl)
+
+			wg := sync.WaitGroup{}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				err := s.processPublish(cl, tx.pk)
+				require.ErrorIs(t, err, tx.expectErr)
+				_ = w.Close()
+			}()
+
+			buf, err := io.ReadAll(r)
+			require.NoError(t, err)
+
+			if tx.expectReponse != nil {
+				require.Equal(t, tx.expectReponse, buf)
+			}
+
+			require.Equal(t, tx.expectDisconnect, cl.Closed())
+			wg.Wait()
+			require.Empty(t, published)
+		})
+	}
+}
+
+func TestServerProcessPublishOnPublishErrorInline(t *testing.T) {
+	s := newServerWithInlineClient()
+	hook := new(modifiedHookBase)
+	hook.fail = true
+	hook.err = packets.ErrRejectPacket
+	require.NoError(t, s.AddHook(hook, nil))
+	_ = s.Serve()
+	defer s.Close()
+
+	err := s.Publish("a/b/c", []byte("hello"), false, 1)
+	require.NoError(t, err)
+	require.False(t, s.inlineClient.Closed())
 }
 
 func TestServerProcessPacketPublishQos0(t *testing.T) {
