@@ -1753,7 +1753,7 @@ func TestServerProcessPublishOnMessageRecvRejectedQos0(t *testing.T) {
 	_ = s.Serve()
 	defer s.Close()
 	cl, _, _ := newTestClient()
-	
+
 	// QoS 0 rejections should be silently ignored (return nil)
 	err = s.processPublish(cl, *packets.TPacketData[packets.Publish].Get(packets.TPublishBasic).Packet)
 	require.NoError(t, err)
