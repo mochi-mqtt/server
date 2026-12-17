@@ -1634,6 +1634,27 @@ func TestServerProcessPacketPublishMaximumReceive(t *testing.T) {
 	require.Equal(t, packets.TPacketData[packets.Disconnect].Get(packets.TDisconnectReceiveMaximum).RawBytes, buf)
 }
 
+func TestServerProcessPacketPublishQos0MaximumReceive(t *testing.T) {
+	s := newServer()
+	_ = s.Serve()
+	defer s.Close()
+
+	cl, r, w := newTestClient()
+	cl.Properties.ProtocolVersion = 5
+	cl.State.Inflight.ResetReceiveQuota(0)
+	s.Clients.Add(cl)
+
+	go func() {
+		err := s.processPacket(cl, *packets.TPacketData[packets.Publish].Get(packets.TPublishBasic).Packet)
+		require.NoError(t, err)
+		_ = w.Close()
+	}()
+
+	buf, err := io.ReadAll(r)
+	require.NoError(t, err)
+	require.Empty(t, buf)
+}
+
 func TestServerProcessPublishInvalidTopic(t *testing.T) {
 	s := newServer()
 	_ = s.Serve()
