@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2022 mochi-mqtt, mochi-co
 // SPDX-FileContributor: mochi-co
+// SPDX-FileContributor: Beehtrix <walkin_danger@hotmail.com>
 
 package mqtt
 
@@ -3598,6 +3599,52 @@ func TestServerClearExpiredClients(t *testing.T) {
 
 	s.clearExpiredClients(n)
 	require.Equal(t, 2, s.Clients.Len())
+}
+
+func TestServerClearExpiredClientsRemovesSubscriptions(t *testing.T) {
+	s := newServer()
+	n := time.Now().Unix()
+
+	sub := packets.Subscription{Filter: "a/b/c", Qos: 1}
+
+	// Expired session with a subscription.
+	cl, _, _ := newTestClient()
+	cl.ID = "cl-expired"
+	cl.Properties.ProtocolVersion = 5
+	cl.Properties.Props.SessionExpiryInterval = 8
+	cl.Properties.Props.SessionExpiryIntervalFlag = true
+	cl.State.disconnected = n - 10
+	cl.State.cancelOpen()
+	cl.State.Subscriptions.Add(sub.Filter, sub)
+	s.Topics.Subscribe(cl.ID, sub)
+	atomic.AddInt64(&s.Info.Subscriptions, 1)
+	s.Clients.Add(cl)
+
+	// Unexpired session with a subscription.
+	cl0, _, _ := newTestClient()
+	cl0.ID = "cl-active"
+	cl0.Properties.ProtocolVersion = 5
+	cl0.Properties.Props.SessionExpiryInterval = 12
+	cl0.Properties.Props.SessionExpiryIntervalFlag = true
+	cl0.State.disconnected = n - 10
+	cl0.State.cancelOpen()
+	cl0.State.Subscriptions.Add(sub.Filter, sub)
+	s.Topics.Subscribe(cl0.ID, sub)
+	atomic.AddInt64(&s.Info.Subscriptions, 1)
+	s.Clients.Add(cl0)
+
+	require.Equal(t, 2, len(s.Topics.Subscribers("a/b/c").Subscriptions))
+	require.Equal(t, int64(2), atomic.LoadInt64(&s.Info.Subscriptions))
+
+	s.clearExpiredClients(n)
+
+	_, ok := s.Clients.Get(cl.ID)
+	require.False(t, ok)
+	require.Equal(t, 0, cl.State.Subscriptions.Len())
+	require.Equal(t, 1, len(s.Topics.Subscribers("a/b/c").Subscriptions))
+	require.Equal(t, int64(1), atomic.LoadInt64(&s.Info.Subscriptions))
+	_, ok = s.Topics.Subscribers("a/b/c").Subscriptions[cl0.ID]
+	require.True(t, ok)
 }
 
 func TestLoadServerInfoRestoreOnRestart(t *testing.T) {
