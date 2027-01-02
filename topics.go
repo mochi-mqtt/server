@@ -104,6 +104,28 @@ func (a *OutboundTopicAliases) Set(topic string) (uint16, bool) {
 	return uint16(i) + 1, false
 }
 
+// peek returns the committed alias for topic (with exists=true) or the candidate
+// next alias without mutating internal state (with exists=false).
+func (a *OutboundTopicAliases) peek(topic string) (uint16, bool) {
+	a.RLock()
+	defer a.RUnlock()
+
+	if a.maximum == 0 {
+		return 0, false
+	}
+
+	if i, ok := a.internal[topic]; ok {
+		return i, true
+	}
+
+	i := atomic.LoadUint32(&a.cursor)
+	if i+1 > uint32(a.maximum) {
+		return 0, false
+	}
+
+	return uint16(i) + 1, false
+}
+
 // SharedSubscriptions contains a map of subscriptions to a shared filter,
 // keyed on share group then client id.
 type SharedSubscriptions struct {

@@ -29,14 +29,15 @@ var (
 // Websocket is a listener for establishing websocket connections.
 type Websocket struct { // [MQTT-4.2.0-1]
 	sync.RWMutex
-	id        string              // the internal id of the listener
-	address   string              // the network address to bind to
-	config    Config              // configuration values for the listener
-	listen    *http.Server        // a http server for serving websocket connections
-	log       *slog.Logger        // server logger
-	establish EstablishFn         // the server's establish connection handler
-	upgrader  *websocket.Upgrader //  upgrade the incoming http/tcp connection to a websocket compliant connection.
-	end       uint32              // ensure the close methods are only called once
+	establishMu sync.RWMutex        // synchronizes establish callback without contending with Close
+	id          string              // the internal id of the listener
+	address     string              // the network address to bind to
+	config      Config              // configuration values for the listener
+	listen      *http.Server        // a http server for serving websocket connections
+	log         *slog.Logger        // server logger
+	establish   EstablishFn         // the server's establish connection handler
+	upgrader    *websocket.Upgrader //  upgrade the incoming http/tcp connection to a websocket compliant connection.
+	end         uint32              // ensure the close methods are only called once
 }
 
 // NewWebsocket initializes and returns a new Websocket listener, listening on an address.
@@ -98,7 +99,14 @@ func (l *Websocket) handler(w http.ResponseWriter, r *http.Request) {
 	}
 	defer c.Close()
 
-	err = l.establish(l.id, &wsConn{Conn: c.UnderlyingConn(), c: c})
+	l.establishMu.RLock()
+	establish := l.establish
+	l.establishMu.RUnlock()
+	if establish == nil {
+		return
+	}
+
+	err = establish(l.id, &wsConn{Conn: c.UnderlyingConn(), c: c})
 	if err != nil {
 		l.log.Warn("", "error", err)
 	}
@@ -108,7 +116,9 @@ func (l *Websocket) handler(w http.ResponseWriter, r *http.Request) {
 // establishment callback for any received.
 func (l *Websocket) Serve(establish EstablishFn) {
 	var err error
+	l.establishMu.Lock()
 	l.establish = establish
+	l.establishMu.Unlock()
 
 	if l.listen.TLSConfig != nil {
 		err = l.listen.ListenAndServeTLS("", "")

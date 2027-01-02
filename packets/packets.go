@@ -471,6 +471,10 @@ func (pk *Packet) ConnectValidate() Code {
 		return ErrProtocolViolationFlagNoPassword // [MQTT-3.1.2-19]
 	}
 
+	if pk.ProtocolVersion < 5 && !pk.Connect.UsernameFlag && pk.Connect.PasswordFlag {
+		return ErrProtocolViolationFlagNoUsername // [v3.1.1 MQTT-3.1.2-22]
+	}
+
 	if !pk.Connect.PasswordFlag && len(pk.Connect.Password) > 0 {
 		return ErrProtocolViolationPasswordNoFlag // [MQTT-3.1.2-18]
 	}
@@ -491,6 +495,10 @@ func (pk *Packet) ConnectValidate() Code {
 
 	if !pk.Connect.WillFlag && pk.Connect.WillRetain {
 		return ErrProtocolViolationWillFlagSurplusRetain // [MQTT-3.1.2-13]
+	}
+
+	if !pk.Connect.WillFlag && pk.Connect.WillQos != 0 {
+		return ErrProtocolViolationQosOutOfRange // [MQTT-3.1.2-11]
 	}
 
 	return CodeSuccess

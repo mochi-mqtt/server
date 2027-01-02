@@ -74,12 +74,13 @@ func (l *UnixSock) Serve(establish EstablishFn) {
 		}
 
 		if atomic.LoadUint32(&l.end) == 0 {
-			go func() {
-				err = establish(l.id, conn)
-				if err != nil {
+			go func(c net.Conn) {
+				if err := establish(l.id, c); err != nil {
 					l.log.Warn("", "error", err)
 				}
-			}()
+			}(conn)
+		} else {
+			_ = conn.Close()
 		}
 	}
 }
@@ -90,13 +91,14 @@ func (l *UnixSock) Close(closeClients CloseFn) {
 	defer l.Unlock()
 
 	if atomic.CompareAndSwapUint32(&l.end, 0, 1) {
+		if l.listen != nil {
+			_ = l.listen.Close()
+		}
 		closeClients(l.id)
+		return
 	}
 
 	if l.listen != nil {
-		err := l.listen.Close()
-		if err != nil {
-			return
-		}
+		_ = l.listen.Close()
 	}
 }
