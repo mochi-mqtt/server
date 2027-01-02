@@ -88,11 +88,22 @@ func (cl *Clients) Delete(id string) {
 	delete(cl.internal, id)
 }
 
+// deleteIf removes a client only if the map still points to the exact target instance.
+func (cl *Clients) deleteIf(id string, target *Client) bool {
+	cl.Lock()
+	defer cl.Unlock()
+	if cur, ok := cl.internal[id]; ok && cur == target {
+		delete(cl.internal, id)
+		return true
+	}
+	return false
+}
+
 // GetByListener returns clients matching a listener id.
 func (cl *Clients) GetByListener(id string) []*Client {
 	cl.RLock()
 	defer cl.RUnlock()
-	clients := make([]*Client, 0, cl.Len())
+	clients := make([]*Client, 0, len(cl.internal))
 	for _, client := range cl.internal {
 		if client.Net.Listener == id && !client.Closed() {
 			clients = append(clients, client)
@@ -132,13 +143,19 @@ type ClientProperties struct {
 
 // Will contains the last will and testament details for a client connection.
 type Will struct {
-	Payload           []byte                 // -
-	User              []packets.UserProperty // -
-	TopicName         string                 // -
-	Flag              uint32                 // 0,1
-	WillDelayInterval uint32                 // -
-	Qos               byte                   // -
-	Retain            bool                   // -
+	Payload               []byte                 // -
+	User                  []packets.UserProperty // -
+	TopicName             string                 // -
+	Flag                  uint32                 // 0,1
+	WillDelayInterval     uint32                 // -
+	Qos                   byte                   // -
+	Retain                bool                   // -
+	ContentType           string                 // -
+	ResponseTopic         string                 // -
+	CorrelationData       []byte                 // -
+	MessageExpiryInterval uint32                 // -
+	PayloadFormat         byte                   // -
+	PayloadFormatFlag     bool                   // -
 }
 
 // ClientState tracks the state of the client.
@@ -150,6 +167,7 @@ type ClientState struct {
 	disconnected    int64                // the time the client disconnected in unix time, for calculating expiry
 	outbound        chan *packets.Packet // queue for pending outbound packets
 	endOnce         sync.Once            // only end once
+	teardownMu      sync.Mutex           // serializes session teardown and session takeover
 	isTakenOver     atomic.Bool          // used to identify orphaned clients
 	packetID        uint32               // the current highest packetID
 	open            context.Context      // indicate that the client is open for packet exchange
@@ -196,12 +214,58 @@ func (cl *Client) WriteLoop() {
 		select {
 		case pk := <-cl.State.outbound:
 			if err := cl.WritePacket(*pk); err != nil {
-				// TODO : Figure out what to do with error
+				if errors.Is(err, packets.ErrPacketTooLarge) && pk.FixedHeader.Type == packets.Publish && pk.FixedHeader.Qos > 0 {
+					if ok := cl.State.Inflight.Delete(pk.PacketID); ok {
+						atomic.AddInt64(&cl.ops.info.Inflight, -1)
+						cl.State.Inflight.IncreaseSendQuota()
+						cl.ops.hooks.OnQosDropped(cl, *pk)
+					}
+					cl.drainImmediateInflight()
+				}
 				cl.ops.log.Debug("failed publishing packet", "error", err, "client", cl.ID, "packet", pk)
 			}
 			atomic.AddInt32(&cl.State.outboundQty, -1)
+		case <-cl.ops.done:
+			cl.Stop(packets.ErrServerShuttingDown)
+			return
 		case <-cl.State.open.Done():
 			return
+		}
+	}
+}
+
+// drainImmediateInflight atomically claims and sends parked QoS > 0 inflight packets
+// while sendQuota is available, discarding oversized packets without leaking quota.
+func (cl *Client) drainImmediateInflight() {
+	for {
+		next, ok := cl.State.Inflight.claimNextImmediate(cl.ops.options.Capabilities.MaximumMessageExpiryInterval)
+		if !ok {
+			return
+		}
+
+		wasUnsent := cl.State.Inflight.isUnsent(next.PacketID)
+		if err := cl.WritePacket(next); err != nil {
+			if errors.Is(err, packets.ErrPacketTooLarge) {
+				if ok := cl.State.Inflight.Delete(next.PacketID); ok {
+					atomic.AddInt64(&cl.ops.info.Inflight, -1)
+					cl.State.Inflight.IncreaseSendQuota()
+					cl.ops.hooks.OnQosDropped(cl, next)
+				}
+				continue
+			}
+
+			// Transport failure before delivery: restore parked state and quota.
+			next.Expiry = -1
+			cl.State.Inflight.Set(next)
+			if wasUnsent {
+				cl.State.Inflight.markUnsent(next.PacketID)
+			}
+			cl.State.Inflight.IncreaseSendQuota()
+			return
+		}
+
+		if wasUnsent {
+			cl.State.Inflight.consumeUnsent(next.PacketID)
 		}
 	}
 }
@@ -241,12 +305,18 @@ func (cl *Client) ParseConnect(lid string, pk packets.Packet) {
 
 	if pk.Connect.WillFlag {
 		cl.Properties.Will = Will{
-			Qos:               pk.Connect.WillQos,
-			Retain:            pk.Connect.WillRetain,
-			Payload:           pk.Connect.WillPayload,
-			TopicName:         pk.Connect.WillTopic,
-			WillDelayInterval: pk.Connect.WillProperties.WillDelayInterval,
-			User:              pk.Connect.WillProperties.User,
+			Qos:                   pk.Connect.WillQos,
+			Retain:                pk.Connect.WillRetain,
+			Payload:               pk.Connect.WillPayload,
+			TopicName:             pk.Connect.WillTopic,
+			WillDelayInterval:     pk.Connect.WillProperties.WillDelayInterval,
+			User:                  pk.Connect.WillProperties.User,
+			ContentType:           pk.Connect.WillProperties.ContentType,
+			ResponseTopic:         pk.Connect.WillProperties.ResponseTopic,
+			CorrelationData:       pk.Connect.WillProperties.CorrelationData,
+			MessageExpiryInterval: pk.Connect.WillProperties.MessageExpiryInterval,
+			PayloadFormat:         pk.Connect.WillProperties.PayloadFormat,
+			PayloadFormatFlag:     pk.Connect.WillProperties.PayloadFormatFlag,
 		}
 		if pk.Properties.SessionExpiryIntervalFlag &&
 			pk.Properties.SessionExpiryInterval < pk.Connect.WillProperties.WillDelayInterval {
@@ -262,7 +332,7 @@ func (cl *Client) ParseConnect(lid string, pk packets.Packet) {
 func (cl *Client) refreshDeadline(keepalive uint16) {
 	var expiry time.Time // nil time can be used to disable deadline if keepalive = 0
 	if keepalive > 0 {
-		expiry = time.Now().Add(time.Duration(keepalive+(keepalive/2)) * time.Second) // [MQTT-3.1.2-22]
+		expiry = time.Now().Add(time.Duration(keepalive) * 1500 * time.Millisecond) // [MQTT-3.1.2-22]
 	}
 
 	if cl.Net.Conn != nil {
@@ -307,18 +377,74 @@ func (cl *Client) ResendInflightMessages(force bool) error {
 	}
 
 	for _, tk := range cl.State.Inflight.GetAll(false) {
-		if tk.FixedHeader.Type == packets.Publish {
+		claimedParked := false
+		if tk.Expiry < 0 && tk.FixedHeader.Type == packets.Publish && tk.FixedHeader.Qos > 0 {
+			claimed, ok := cl.State.Inflight.claimParked(tk.PacketID, cl.ops.options.Capabilities.MaximumMessageExpiryInterval)
+			if !ok {
+				continue // ReceiveMaximum saturated; drainImmediateInflight will deliver once PUBACK frees quota.
+			}
+			tk = claimed
+			claimedParked = true
+		}
+
+		wasUnsent := cl.State.Inflight.isUnsent(tk.PacketID)
+		if tk.FixedHeader.Type == packets.Publish && !wasUnsent {
 			tk.FixedHeader.Dup = true // [MQTT-3.3.1-1] [MQTT-3.3.1-3]
 		}
 
 		cl.ops.hooks.OnQosPublish(cl, tk, tk.Created, 0)
 		err := cl.WritePacket(tk)
 		if err != nil {
+			if errors.Is(err, packets.ErrPacketTooLarge) {
+				if ok := cl.State.Inflight.Delete(tk.PacketID); ok {
+					atomic.AddInt64(&cl.ops.info.Inflight, -1)
+					if tk.FixedHeader.Type == packets.Publish && tk.FixedHeader.Qos > 0 {
+						cl.State.Inflight.IncreaseSendQuota()
+					}
+					cl.ops.hooks.OnQosDropped(cl, tk)
+				}
+				continue
+			}
+			if claimedParked {
+				tk.Expiry = -1
+				cl.State.Inflight.Set(tk)
+				cl.State.Inflight.IncreaseSendQuota()
+			}
 			return err
+		}
+
+		if tk.FixedHeader.Type == packets.Publish && wasUnsent {
+			cl.State.Inflight.consumeUnsent(tk.PacketID)
 		}
 
 		if tk.FixedHeader.Type == packets.Puback || tk.FixedHeader.Type == packets.Pubcomp {
 			if ok := cl.State.Inflight.Delete(tk.PacketID); ok {
+				cl.ops.hooks.OnQosComplete(cl, tk)
+				atomic.AddInt64(&cl.ops.info.Inflight, -1)
+			}
+		}
+	}
+
+	for _, tk := range cl.State.Inflight.getAllInbound() {
+		cl.ops.hooks.OnQosPublish(cl, tk, tk.Created, 0)
+		err := cl.WritePacket(tk)
+		if err != nil {
+			if errors.Is(err, packets.ErrPacketTooLarge) {
+				if ok := cl.State.Inflight.deleteInbound(tk.PacketID); ok {
+					atomic.AddInt64(&cl.ops.info.Inflight, -1)
+					if tk.FixedHeader.Type == packets.Pubrec {
+						cl.State.Inflight.IncreaseReceiveQuota()
+					}
+					cl.ops.hooks.OnQosDropped(cl, tk)
+				}
+				continue
+			}
+			return err
+		}
+
+		if tk.FixedHeader.Type == packets.Puback || tk.FixedHeader.Type == packets.Pubcomp {
+			if ok := cl.State.Inflight.deleteInbound(tk.PacketID); ok {
+				cl.State.Inflight.IncreaseReceiveQuota()
 				cl.ops.hooks.OnQosComplete(cl, tk)
 				atomic.AddInt64(&cl.ops.info.Inflight, -1)
 			}
@@ -336,6 +462,18 @@ func (cl *Client) ClearInflights() {
 			atomic.AddInt64(&cl.ops.info.Inflight, -1)
 		}
 	}
+	for _, tk := range cl.State.Inflight.getAllInbound() {
+		if ok := cl.State.Inflight.deleteInbound(tk.PacketID); ok {
+			cl.ops.hooks.OnQosDropped(cl, tk)
+			atomic.AddInt64(&cl.ops.info.Inflight, -1)
+		}
+	}
+}
+
+// clearInflightsLocal clears in-memory inflights without firing OnQosDropped or changing s.Info.Inflight.
+// Used on persistent session takeover where ownership transfers to the new Client instance.
+func (cl *Client) clearInflightsLocal() {
+	cl.State.Inflight.clearLocal()
 }
 
 // ClearExpiredInflights deletes any inflight messages which have expired.
@@ -350,6 +488,24 @@ func (cl *Client) ClearExpiredInflights(now, maximumExpiry int64) []uint16 {
 
 		if expired || enforced {
 			if ok := cl.State.Inflight.Delete(tk.PacketID); ok {
+				if tk.FixedHeader.Type == packets.Publish && tk.FixedHeader.Qos > 0 && tk.Expiry >= 0 {
+					cl.State.Inflight.IncreaseSendQuota()
+				}
+				cl.ops.hooks.OnQosDropped(cl, tk)
+				atomic.AddInt64(&cl.ops.info.Inflight, -1)
+				deleted = append(deleted, tk.PacketID)
+			}
+		}
+	}
+
+	for _, tk := range cl.State.Inflight.getAllInbound() {
+		expired := tk.ProtocolVersion == 5 && tk.Expiry > 0 && tk.Expiry < now // [MQTT-3.3.2-5]
+		enforced := maximumExpiry > 0 && now-tk.Created > maximumExpiry
+		if expired || enforced {
+			if ok := cl.State.Inflight.deleteInbound(tk.PacketID); ok {
+				if tk.FixedHeader.Type == packets.Pubrec {
+					cl.State.Inflight.IncreaseReceiveQuota()
+				}
 				cl.ops.hooks.OnQosDropped(cl, tk)
 				atomic.AddInt64(&cl.ops.info.Inflight, -1)
 				deleted = append(deleted, tk.PacketID)
@@ -545,8 +701,8 @@ func (cl *Client) WritePacket(pk packets.Packet) error {
 		pk.Mods.MaxSize = cl.Properties.Props.MaximumPacketSize
 	}
 
-	if cl.Properties.Props.RequestProblemInfoFlag && cl.Properties.Props.RequestProblemInfo == 0x0 {
-		pk.Mods.DisallowProblemInfo = true // [MQTT-3.1.2-29] strict, no problem info on any packet if set
+	if cl.Properties.Props.RequestProblemInfoFlag && cl.Properties.Props.RequestProblemInfo == 0x0 && pk.FixedHeader.Type != packets.Publish {
+		pk.Mods.DisallowProblemInfo = true // [MQTT-3.1.2-29] never strip UserProperty from PUBLISH
 	}
 
 	if pk.FixedHeader.Type != packets.Connack || cl.Properties.Props.RequestResponseInfo == 0x1 || cl.ops.options.Capabilities.Compatibilities.AlwaysReturnResponseInfo {
@@ -555,79 +711,106 @@ func (cl *Client) WritePacket(pk packets.Packet) error {
 
 	pk = cl.ops.hooks.OnPacketEncode(cl, pk)
 
-	var err error
 	buf := new(bytes.Buffer)
-	switch pk.FixedHeader.Type {
-	case packets.Connect:
-		err = pk.ConnectEncode(buf)
-	case packets.Connack:
-		err = pk.ConnackEncode(buf)
-	case packets.Publish:
-		err = pk.PublishEncode(buf)
-	case packets.Puback:
-		err = pk.PubackEncode(buf)
-	case packets.Pubrec:
-		err = pk.PubrecEncode(buf)
-	case packets.Pubrel:
-		err = pk.PubrelEncode(buf)
-	case packets.Pubcomp:
-		err = pk.PubcompEncode(buf)
-	case packets.Subscribe:
-		err = pk.SubscribeEncode(buf)
-	case packets.Suback:
-		err = pk.SubackEncode(buf)
-	case packets.Unsubscribe:
-		err = pk.UnsubscribeEncode(buf)
-	case packets.Unsuback:
-		err = pk.UnsubackEncode(buf)
-	case packets.Pingreq:
-		err = pk.PingreqEncode(buf)
-	case packets.Pingresp:
-		err = pk.PingrespEncode(buf)
-	case packets.Disconnect:
-		err = pk.DisconnectEncode(buf)
-	case packets.Auth:
-		err = pk.AuthEncode(buf)
-	default:
-		err = fmt.Errorf("%w: %v", packets.ErrNoValidPacketAvailable, pk.FixedHeader.Type)
-	}
-	if err != nil {
-		return err
-	}
-
-	if pk.Mods.MaxSize > 0 && uint32(buf.Len()) > pk.Mods.MaxSize {
-		return packets.ErrPacketTooLarge // [MQTT-3.1.2-24] [MQTT-3.1.2-25]
-	}
-
 	n, err := func() (int64, error) {
 		cl.Lock()
 		defer cl.Unlock()
+
+		var pendingAliasTopic string
+		if pk.FixedHeader.Type == packets.Publish &&
+			cl.Properties.ProtocolVersion == 5 &&
+			pk.TopicName != "" &&
+			!pk.Properties.TopicAliasFlag &&
+			cl.Properties.Props.TopicAliasMaximum > 0 &&
+			cl.State.TopicAliases.Outbound != nil {
+			alias, aliasExists := cl.State.TopicAliases.Outbound.peek(pk.TopicName)
+			if alias > 0 {
+				pk.Properties.TopicAlias = alias
+				pk.Properties.TopicAliasFlag = true
+				if aliasExists {
+					pk.TopicName = ""
+				} else {
+					pendingAliasTopic = pk.TopicName
+				}
+			}
+		}
+
+		var err error
+		switch pk.FixedHeader.Type {
+		case packets.Connect:
+			err = pk.ConnectEncode(buf)
+		case packets.Connack:
+			err = pk.ConnackEncode(buf)
+		case packets.Publish:
+			err = pk.PublishEncode(buf)
+		case packets.Puback:
+			err = pk.PubackEncode(buf)
+		case packets.Pubrec:
+			err = pk.PubrecEncode(buf)
+		case packets.Pubrel:
+			err = pk.PubrelEncode(buf)
+		case packets.Pubcomp:
+			err = pk.PubcompEncode(buf)
+		case packets.Subscribe:
+			err = pk.SubscribeEncode(buf)
+		case packets.Suback:
+			err = pk.SubackEncode(buf)
+		case packets.Unsubscribe:
+			err = pk.UnsubscribeEncode(buf)
+		case packets.Unsuback:
+			err = pk.UnsubackEncode(buf)
+		case packets.Pingreq:
+			err = pk.PingreqEncode(buf)
+		case packets.Pingresp:
+			err = pk.PingrespEncode(buf)
+		case packets.Disconnect:
+			err = pk.DisconnectEncode(buf)
+		case packets.Auth:
+			err = pk.AuthEncode(buf)
+		default:
+			err = fmt.Errorf("%w: %v", packets.ErrNoValidPacketAvailable, pk.FixedHeader.Type)
+		}
+		if err != nil {
+			return 0, err
+		}
+
+		if pk.Mods.MaxSize > 0 && uint32(buf.Len()) > pk.Mods.MaxSize {
+			return 0, packets.ErrPacketTooLarge // [MQTT-3.1.2-24] [MQTT-3.1.2-25]
+		}
+
+		var n int64
 		if len(cl.State.outbound) == 0 {
 			if cl.Net.outbuf == nil {
-				return buf.WriteTo(cl.Net.Conn)
+				n, err = buf.WriteTo(cl.Net.Conn)
+			} else {
+				// first write to buffer, then flush buffer
+				written, _ := cl.Net.outbuf.Write(buf.Bytes()) // will always be successful
+				n = int64(written)
+				err = cl.flushOutbuf()
 			}
-
-			// first write to buffer, then flush buffer
-			n, _ := cl.Net.outbuf.Write(buf.Bytes()) // will always be successful
-			err = cl.flushOutbuf()
-			return int64(n), err
-		}
-
-		// there are more writes in the queue
-		if cl.Net.outbuf == nil {
-			if buf.Len() >= cl.ops.options.ClientNetWriteBufferSize {
-				return buf.WriteTo(cl.Net.Conn)
+		} else {
+			// there are more writes in the queue
+			if cl.Net.outbuf == nil {
+				if buf.Len() >= cl.ops.options.ClientNetWriteBufferSize {
+					n, err = buf.WriteTo(cl.Net.Conn)
+				} else {
+					cl.Net.outbuf = new(bytes.Buffer)
+					written, _ := cl.Net.outbuf.Write(buf.Bytes())
+					n = int64(written)
+				}
+			} else {
+				written, _ := cl.Net.outbuf.Write(buf.Bytes()) // will always be successful
+				n = int64(written)
+				if cl.Net.outbuf.Len() >= cl.ops.options.ClientNetWriteBufferSize {
+					err = cl.flushOutbuf()
+				}
 			}
-			cl.Net.outbuf = new(bytes.Buffer)
 		}
 
-		n, _ := cl.Net.outbuf.Write(buf.Bytes()) // will always be successful
-		if cl.Net.outbuf.Len() < cl.ops.options.ClientNetWriteBufferSize {
-			return int64(n), nil
+		if err == nil && pendingAliasTopic != "" {
+			cl.State.TopicAliases.Outbound.Set(pendingAliasTopic)
 		}
-
-		err = cl.flushOutbuf()
-		return int64(n), err
+		return n, err
 	}()
 	if err != nil {
 		return err

@@ -104,6 +104,28 @@ func (a *OutboundTopicAliases) Set(topic string) (uint16, bool) {
 	return uint16(i) + 1, false
 }
 
+// peek returns the committed alias for topic (with exists=true) or the candidate
+// next alias without mutating internal state (with exists=false).
+func (a *OutboundTopicAliases) peek(topic string) (uint16, bool) {
+	a.RLock()
+	defer a.RUnlock()
+
+	if a.maximum == 0 {
+		return 0, false
+	}
+
+	if i, ok := a.internal[topic]; ok {
+		return i, true
+	}
+
+	i := atomic.LoadUint32(&a.cursor)
+	if i+1 > uint32(a.maximum) {
+		return 0, false
+	}
+
+	return uint16(i) + 1, false
+}
+
 // SharedSubscriptions contains a map of subscriptions to a shared filter,
 // keyed on share group then client id.
 type SharedSubscriptions struct {
@@ -551,8 +573,8 @@ func (x *TopicsIndex) scanMessages(filter string, d int, n *particle, pks []pack
 			}
 
 			if !hasNext {
-				if adjacent.retainPath != "" {
-					if pk, ok := x.Retained.Get(adjacent.retainPath); ok {
+				if rp := adjacent.retained(); rp != "" {
+					if pk, ok := x.Retained.Get(rp); ok {
 						pks = append(pks, pk)
 					}
 				}
@@ -570,8 +592,10 @@ func (x *TopicsIndex) scanMessages(filter string, d int, n *particle, pks []pack
 			return x.scanMessages(filter, d+1, particle, pks)
 		}
 
-		if pk, ok := x.Retained.Get(particle.retainPath); ok {
-			pks = append(pks, pk)
+		if rp := particle.retained(); rp != "" {
+			if pk, ok := x.Retained.Get(rp); ok {
+				pks = append(pks, pk)
+			}
 		}
 	}
 
@@ -732,12 +756,17 @@ func IsValidFilter(filter string, forPublish bool) bool {
 
 	if hasNext && strings.EqualFold(prefix, SharePrefix) {
 		group, hasNext := isolateParticle(filter, 1)
-		if !hasNext {
+		if !hasNext || len(group) == 0 {
 			return false // [MQTT-4.8.2-1]
 		}
 
 		if strings.ContainsRune(group, '+') || strings.ContainsRune(group, '#') {
 			return false // [MQTT-4.8.2-2]
+		}
+
+		// Filter after "$share/<group>/" must be at least 1 character long ([MQTT-4.8.2-1] [MQTT-4.7.3-1])
+		if len(filter) <= len(prefix)+1+len(group)+1 {
+			return false
 		}
 	}
 
@@ -754,6 +783,14 @@ type particle struct {
 	inlineSubscriptions *InlineSubscriptions // a map of inline subscriptions for this particle
 	retainPath          string               // path of a retained message
 	sync.Mutex                               // mutex for when making changes to the particle
+}
+
+// retained returns the retainPath of the particle safely under its lock.
+func (p *particle) retained() string {
+	p.Lock()
+	rp := p.retainPath
+	p.Unlock()
+	return rp
 }
 
 // newParticle returns a pointer to a new instance of particle.

@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -141,6 +142,8 @@ type Server struct {
 	Info         *system.Info         // values about the server commonly known as $SYS topics
 	loop         *loop                // loop contains tickers for the system event loop
 	done         chan bool            // indicate that the server is ending
+	doneOnce     sync.Once            // ensures Close() is idempotent
+	loopWg       sync.WaitGroup       // waits for eventLoop to exit during Close()
 	Log          *slog.Logger         // minimal no-alloc logger
 	hooks        *Hooks               // hooks contains hooks for extra functionality such as auth and persistent storage
 	inlineClient *Client              // inlineClient is a special client used for inline subscriptions and inline Publish
@@ -162,6 +165,7 @@ type ops struct {
 	info    *system.Info // pointers to server system info
 	hooks   *Hooks       // pointer to the server hooks
 	log     *slog.Logger // a structured logger for the client
+	done    <-chan bool  // closed when Server.Close() initiates shutdown
 }
 
 // New returns a new instance of mochi mqtt broker. Optional parameters
@@ -245,6 +249,7 @@ func (s *Server) NewClient(c net.Conn, listener string, id string, inline bool) 
 		info:    s.Info,
 		hooks:   s.hooks,
 		log:     s.Log,
+		done:    s.done,
 	})
 
 	cl.ID = id
@@ -363,7 +368,11 @@ func (s *Server) Serve() error {
 		}
 	}
 
-	go s.eventLoop()                            // spin up event loop for issuing $SYS values and closing server.
+	s.loopWg.Add(1)
+	go func() {
+		defer s.loopWg.Done()
+		s.eventLoop() // spin up event loop for issuing $SYS values and closing server.
+	}()
 	s.Listeners.ServeAll(s.EstablishConnection) // start listening on all listeners.
 	s.publishSysTopics()                        // begin publishing $SYS system values.
 	s.hooks.OnStarted()
@@ -380,6 +389,10 @@ func (s *Server) eventLoop() {
 		select {
 		case <-s.done:
 			s.loop.sysTopics.Stop()
+			s.loop.clientExpiry.Stop()
+			s.loop.inflightExpiry.Stop()
+			s.loop.retainedExpiry.Stop()
+			s.loop.willDelaySend.Stop()
 			return
 		case <-s.loop.sysTopics.C:
 			s.publishSysTopics()
@@ -404,11 +417,21 @@ func (s *Server) EstablishConnection(listener string, c net.Conn) error {
 // attachClient validates an incoming client connection and if viable, attaches the client
 // to the server, performs session housekeeping, and reads incoming packets.
 func (s *Server) attachClient(cl *Client, listener string) error {
+	if !s.Listeners.TryAddClient() {
+		cl.Stop(packets.ErrServerShuttingDown)
+		return ErrConnectionClosed
+	}
 	defer s.Listeners.ClientsWg.Done()
-	s.Listeners.ClientsWg.Add(1)
 
-	go cl.WriteLoop()
-	defer cl.Stop(nil)
+	writeDone := make(chan struct{})
+	go func() {
+		defer close(writeDone)
+		cl.WriteLoop()
+	}()
+	defer func() {
+		cl.Stop(nil)
+		<-writeDone
+	}()
 
 	pk, err := s.readConnectionPacket(cl)
 	if err != nil {
@@ -457,6 +480,13 @@ func (s *Server) attachClient(cl *Client, listener string) error {
 	sessionPresent := s.inheritClientSession(pk, cl)
 	s.Clients.Add(cl) // [MQTT-4.1.0-1]
 
+	select {
+	case <-s.done:
+		_ = s.DisconnectClient(cl, packets.ErrServerShuttingDown)
+		return packets.ErrServerShuttingDown
+	default:
+	}
+
 	err = s.SendConnack(cl, code, sessionPresent, nil) // [MQTT-3.1.4-5] [MQTT-3.2.0-1] [MQTT-3.2.0-2] &[MQTT-3.14.0-1]
 	if err != nil {
 		return fmt.Errorf("ack connection packet: %w", err)
@@ -485,10 +515,14 @@ func (s *Server) attachClient(cl *Client, listener string) error {
 	expire := (cl.Properties.ProtocolVersion == 5 && cl.Properties.Props.SessionExpiryInterval == 0) || (cl.Properties.ProtocolVersion < 5 && cl.Properties.Clean)
 	s.hooks.OnDisconnect(cl, err, expire)
 
-	if expire && !cl.IsTakenOver() {
-		cl.ClearInflights()
-		s.UnsubscribeClient(cl)
-		s.Clients.Delete(cl.ID) // [MQTT-4.1.0-2] ![MQTT-3.1.2-23]
+	if expire {
+		cl.State.teardownMu.Lock()
+		if !cl.IsTakenOver() {
+			cl.ClearInflights()
+			s.UnsubscribeClient(cl)
+			s.Clients.deleteIf(cl.ID, cl) // [MQTT-4.1.0-2] ![MQTT-3.1.2-23]
+		}
+		cl.State.teardownMu.Unlock()
 	}
 
 	return err
@@ -542,7 +576,7 @@ func (s *Server) validateConnect(cl *Client, pk packets.Packet) packets.Code {
 	}
 
 	if cl.Properties.ProtocolVersion < 5 && !pk.Connect.Clean && pk.Connect.ClientIdentifier == "" {
-		return packets.ErrUnspecifiedError
+		return packets.ErrClientIdentifierNotValid // [v3.1.1 MQTT-3.1.3-8]
 	}
 
 	if cl.Properties.ProtocolVersion < s.Options.Capabilities.MinimumProtocolVersion {
@@ -561,7 +595,16 @@ func (s *Server) validateConnect(cl *Client, pk packets.Packet) packets.Code {
 // session is abandoned.
 func (s *Server) inheritClientSession(pk packets.Packet, cl *Client) bool {
 	if existing, ok := s.Clients.Get(cl.ID); ok {
-		_ = s.DisconnectClient(existing, packets.ErrSessionTakenOver)                                   // [MQTT-3.1.4-3]
+		_ = s.DisconnectClient(existing, packets.ErrSessionTakenOver) // [MQTT-3.1.4-3]
+
+		existing.State.teardownMu.Lock()
+		defer existing.State.teardownMu.Unlock()
+
+		// If existing was already cleaned up by concurrent teardown or expiry while disconnecting, start fresh.
+		if cur, stillPresent := s.Clients.Get(cl.ID); !stillPresent || cur != existing {
+			return false
+		}
+
 		if pk.Connect.Clean || (existing.Properties.Clean && existing.Properties.ProtocolVersion < 5) { // [MQTT-3.1.2-4] [MQTT-3.1.4-4]
 			s.UnsubscribeClient(existing)
 			existing.ClearInflights()
@@ -572,9 +615,31 @@ func (s *Server) inheritClientSession(pk packets.Packet, cl *Client) bool {
 		existing.State.isTakenOver.Store(true)
 		if existing.State.Inflight.Len() > 0 {
 			cl.State.Inflight = existing.State.Inflight.Clone() // [MQTT-3.1.2-5]
-			if cl.State.Inflight.maximumReceiveQuota == 0 && cl.ops.options.Capabilities.ReceiveMaximum != 0 {
-				cl.State.Inflight.ResetReceiveQuota(int32(cl.ops.options.Capabilities.ReceiveMaximum)) // server receive max per client
-				cl.State.Inflight.ResetSendQuota(int32(cl.Properties.Props.ReceiveMaximum))            // client receive max
+			cl.State.Inflight.ResetReceiveQuota(int32(cl.ops.options.Capabilities.ReceiveMaximum))
+			cl.State.Inflight.ResetSendQuota(int32(cl.Properties.Props.ReceiveMaximum))
+			outbound := cl.State.Inflight.GetAll(false)
+			for _, tk := range outbound {
+				if tk.FixedHeader.Type == packets.Pubrel {
+					if cl.Properties.Props.ReceiveMaximum > 0 {
+						atomic.AddInt32(&cl.State.Inflight.sendQuota, -1)
+					}
+				}
+			}
+			for _, tk := range outbound {
+				if tk.FixedHeader.Type == packets.Publish && tk.FixedHeader.Qos > 0 && tk.Expiry >= 0 {
+					if !cl.State.Inflight.tryDecreaseSendQuota() {
+						if !cl.State.Inflight.isUnsent(tk.PacketID) {
+							tk.FixedHeader.Dup = true // [MQTT-3.3.1-1] [MQTT-4.4.0-1]
+						}
+						tk.Expiry = -1
+						cl.State.Inflight.Set(tk)
+					}
+				}
+			}
+			for _, tk := range cl.State.Inflight.getAllInbound() {
+				if tk.FixedHeader.Type == packets.Pubrec {
+					cl.State.Inflight.DecreaseReceiveQuota()
+				}
 			}
 		}
 
@@ -586,10 +651,10 @@ func (s *Server) inheritClientSession(pk packets.Packet, cl *Client) bool {
 			cl.State.Subscriptions.Add(sub.Filter, sub)
 		}
 
-		// Clean the state of the existing client to prevent sequential take-overs
-		// from increasing memory usage by inflights + subs * client-id.
+		// Clean the in-memory state of the existing client without firing OnQosDropped
+		// so storage hooks keep the transferred inflight records for the new session.
 		s.UnsubscribeClient(existing)
-		existing.ClearInflights()
+		existing.clearInflightsLocal()
 
 		s.Log.Debug("session taken over", "client", cl.ID, "old_remote", existing.Net.Remote, "new_remote", cl.Net.Remote)
 
@@ -618,9 +683,13 @@ func (s *Server) SendConnack(cl *Client, reason packets.Code, present bool, prop
 	}
 
 	if reason.Code >= packets.ErrUnspecifiedError.Code {
-		if cl.Properties.ProtocolVersion < 5 {
+		if cl.Properties.ProtocolVersion != 5 {
 			if v3reason, ok := packets.V5CodesToV3[reason]; ok { // NB v3 3.2.2.3 Connack return codes
 				reason = v3reason
+			} else {
+				// Non-v5 protocol violations without a v3.1.1 return code (e.g. reserved flag bit,
+				// invalid CONNECT flags) must disconnect without emitting an illegal >= 0x80 CONNACK.
+				return nil
 			}
 		}
 
@@ -717,14 +786,7 @@ func (s *Server) processPacket(cl *Client, pk packets.Packet) error {
 	}
 
 	if cl.State.Inflight.Len() > 0 && atomic.LoadInt32(&cl.State.Inflight.sendQuota) > 0 {
-		next, ok := cl.State.Inflight.NextImmediate()
-		if ok {
-			_ = cl.WritePacket(next)
-			if ok := cl.State.Inflight.Delete(next.PacketID); ok {
-				atomic.AddInt64(&s.Info.Inflight, -1)
-			}
-			cl.State.Inflight.DecreaseSendQuota()
-		}
+		cl.drainImmediateInflight()
 	}
 
 	return nil
@@ -860,7 +922,7 @@ func (s *Server) processPublish(cl *Client, pk packets.Packet) error {
 		return nil
 	}
 
-	if atomic.LoadInt32(&cl.State.Inflight.receiveQuota) == 0 {
+	if pk.FixedHeader.Qos > 0 && atomic.LoadInt32(&cl.State.Inflight.receiveQuota) == 0 {
 		return s.DisconnectClient(cl, packets.ErrReceiveMaximum) // ~[MQTT-3.3.4-7] ~[MQTT-3.3.4-8]
 	}
 
@@ -890,15 +952,14 @@ func (s *Server) processPublish(cl *Client, pk packets.Packet) error {
 		pk.Expiry = pk.Created + expiry
 	}
 
-	if !cl.Net.Inline {
-		if pki, ok := cl.State.Inflight.Get(pk.PacketID); ok {
-			if pki.FixedHeader.Type == packets.Pubrec { // [MQTT-4.3.3-10]
-				ack := s.buildAck(pk.PacketID, packets.Pubrec, 0, pk.Properties, packets.ErrPacketIdentifierInUse)
-				return cl.WritePacket(ack)
-			}
-			if ok := cl.State.Inflight.Delete(pk.PacketID); ok { // [MQTT-4.3.2-5]
-				atomic.AddInt64(&s.Info.Inflight, -1)
-			}
+	if !cl.Net.Inline && pk.FixedHeader.Qos > 0 {
+		if pki, ok := cl.State.Inflight.getInbound(pk.PacketID); ok && pki.FixedHeader.Type == packets.Pubrec { // [MQTT-4.3.3-10]
+			ack := s.buildAck(pk.PacketID, packets.Pubrec, 0, pk.Properties, packets.ErrPacketIdentifierInUse)
+			return cl.WritePacket(ack)
+		}
+		if pki, ok := cl.State.Inflight.Get(pk.PacketID); ok && pki.FixedHeader.Type == packets.Pubrec { // legacy direct Inflight.Set compat
+			ack := s.buildAck(pk.PacketID, packets.Pubrec, 0, pk.Properties, packets.ErrPacketIdentifierInUse)
+			return cl.WritePacket(ack)
 		}
 	}
 
@@ -911,14 +972,19 @@ func (s *Server) processPublish(cl *Client, pk packets.Packet) error {
 	}
 
 	pkx, err := s.hooks.OnPublish(cl, pk)
+	var rejectCode packets.Code
 	if err == nil {
 		pk = pkx
 	} else if errors.Is(err, packets.ErrRejectPacket) {
 		return nil
 	} else if errors.Is(err, packets.CodeSuccessIgnore) {
 		pk.Ignore = true
-	} else if cl.Properties.ProtocolVersion == 5 && pk.FixedHeader.Qos > 0 && errors.As(err, new(packets.Code)) {
-		err = cl.WritePacket(s.buildAck(pk.PacketID, packets.Puback, 0, pk.Properties, err.(packets.Code)))
+	} else if cl.Properties.ProtocolVersion == 5 && pk.FixedHeader.Qos > 0 && errors.As(err, &rejectCode) {
+		ackType := packets.Puback
+		if pk.FixedHeader.Qos == 2 {
+			ackType = packets.Pubrec
+		}
+		err = cl.WritePacket(s.buildAck(pk.PacketID, ackType, 0, pk.Properties, rejectCode))
 		if err != nil {
 			return err
 		}
@@ -944,7 +1010,7 @@ func (s *Server) processPublish(cl *Client, pk packets.Packet) error {
 		ack = s.buildAck(pk.PacketID, packets.Pubrec, 0, pk.Properties, packets.CodeSuccess) // [MQTT-3.3.4-1] [MQTT-4.3.3-8]
 	}
 
-	if ok := cl.State.Inflight.Set(ack); ok {
+	if ok := cl.State.Inflight.setInbound(ack); ok {
 		atomic.AddInt64(&s.Info.Inflight, 1)
 		s.hooks.OnQosPublish(cl, ack, ack.Created, 0)
 	}
@@ -955,7 +1021,7 @@ func (s *Server) processPublish(cl *Client, pk packets.Packet) error {
 	}
 
 	if pk.FixedHeader.Qos == 1 {
-		if ok := cl.State.Inflight.Delete(ack.PacketID); ok {
+		if ok := cl.State.Inflight.deleteInbound(ack.PacketID); ok {
 			atomic.AddInt64(&s.Info.Inflight, -1)
 		}
 		cl.State.Inflight.IncreaseReceiveQuota()
@@ -1050,17 +1116,6 @@ func (s *Server) publishToClient(cl *Client, sub packets.Subscription, pk packet
 		out.FixedHeader.Qos = s.Options.Capabilities.MaximumQos // [MQTT-3.2.2-9]
 	}
 
-	if cl.Properties.Props.TopicAliasMaximum > 0 {
-		var aliasExists bool
-		out.Properties.TopicAlias, aliasExists = cl.State.TopicAliases.Outbound.Set(pk.TopicName)
-		if out.Properties.TopicAlias > 0 {
-			out.Properties.TopicAliasFlag = true
-			if aliasExists {
-				out.TopicName = ""
-			}
-		}
-	}
-
 	if out.FixedHeader.Qos > 0 {
 		if cl.State.Inflight.Len() >= int(s.Options.Capabilities.MaximumInflight) {
 			// add hook?
@@ -1078,22 +1133,26 @@ func (s *Server) publishToClient(cl *Client, sub packets.Subscription, pk packet
 		}
 
 		out.PacketID = uint16(i) // [MQTT-2.2.1-4]
-		sentQuota := atomic.LoadInt32(&cl.State.Inflight.sendQuota)
+		quotaAcquired := cl.State.Inflight.tryDecreaseSendQuota()
+		if !quotaAcquired {
+			out.Expiry = -1
+			cl.State.Inflight.markUnsent(out.PacketID)
+		}
 
 		if ok := cl.State.Inflight.Set(out); ok { // [MQTT-4.3.2-3] [MQTT-4.3.3-3]
 			atomic.AddInt64(&s.Info.Inflight, 1)
 			s.hooks.OnQosPublish(cl, out, out.Created, 0)
-			cl.State.Inflight.DecreaseSendQuota()
 		}
 
-		if sentQuota == 0 && atomic.LoadInt32(&cl.State.Inflight.maximumSendQuota) > 0 {
-			out.Expiry = -1
-			cl.State.Inflight.Set(out)
+		if !quotaAcquired {
 			return out, nil
 		}
 	}
 
 	if cl.Net.Conn == nil || cl.Closed() {
+		if out.FixedHeader.Qos > 0 {
+			cl.State.Inflight.markUnsent(out.PacketID)
+		}
 		return out, packets.CodeDisconnect
 	}
 
@@ -1180,6 +1239,7 @@ func (s *Server) processPubrec(cl *Client, pk packets.Packet) error {
 
 	if pk.ReasonCode >= packets.ErrUnspecifiedError.Code || !pk.ReasonCodeValid() { // [MQTT-4.3.3-4]
 		if ok := cl.State.Inflight.Delete(pk.PacketID); ok {
+			cl.State.Inflight.IncreaseSendQuota()
 			atomic.AddInt64(&s.Info.Inflight, -1)
 		}
 		cl.ops.hooks.OnQosDropped(cl, pk)
@@ -1194,12 +1254,24 @@ func (s *Server) processPubrec(cl *Client, pk packets.Packet) error {
 
 // processPubrel processes a Pubrel packet, denoting completion of a QOS 2 packet sent from the client.
 func (s *Server) processPubrel(cl *Client, pk packets.Packet) error {
-	if _, ok := cl.State.Inflight.Get(pk.PacketID); !ok { // [MQTT-4.3.3-7] [MQTT-4.3.3-13]
-		return cl.WritePacket(s.buildAck(pk.PacketID, packets.Pubcomp, 0, pk.Properties, packets.ErrPacketIdentifierNotFound))
+	fromInbound := true
+	if _, ok := cl.State.Inflight.getInbound(pk.PacketID); !ok {
+		if pki, ok := cl.State.Inflight.Get(pk.PacketID); ok && pki.FixedHeader.Type != packets.Publish && pki.FixedHeader.Type != packets.Pubrel {
+			fromInbound = false
+		} else { // [MQTT-4.3.3-7] [MQTT-4.3.3-13]
+			return cl.WritePacket(s.buildAck(pk.PacketID, packets.Pubcomp, 0, pk.Properties, packets.ErrPacketIdentifierNotFound))
+		}
 	}
 
 	if pk.ReasonCode >= packets.ErrUnspecifiedError.Code || !pk.ReasonCodeValid() { // [MQTT-4.3.3-9]
-		if ok := cl.State.Inflight.Delete(pk.PacketID); ok {
+		var deleted bool
+		if fromInbound {
+			deleted = cl.State.Inflight.deleteInbound(pk.PacketID)
+		} else {
+			deleted = cl.State.Inflight.Delete(pk.PacketID)
+		}
+		if deleted {
+			cl.State.Inflight.IncreaseReceiveQuota()
 			atomic.AddInt64(&s.Info.Inflight, -1)
 		}
 		cl.ops.hooks.OnQosDropped(cl, pk)
@@ -1207,16 +1279,26 @@ func (s *Server) processPubrel(cl *Client, pk packets.Packet) error {
 	}
 
 	ack := s.buildAck(pk.PacketID, packets.Pubcomp, 0, pk.Properties, packets.CodeSuccess) // [MQTT-4.3.3-11]
-	cl.State.Inflight.Set(ack)
+	if fromInbound {
+		cl.State.Inflight.setInbound(ack)
+	} else {
+		cl.State.Inflight.Set(ack)
+	}
 
 	err := cl.WritePacket(ack)
 	if err != nil {
 		return err
 	}
 
-	cl.State.Inflight.IncreaseReceiveQuota()             // +1 RECV QUOTA
-	cl.State.Inflight.IncreaseSendQuota()                // +1 SENT QUOTA
-	if ok := cl.State.Inflight.Delete(pk.PacketID); ok { // [MQTT-4.3.3-12]
+	cl.State.Inflight.IncreaseReceiveQuota() // +1 RECV QUOTA
+	cl.State.Inflight.IncreaseSendQuota()    // +1 SENT QUOTA
+	var deleted bool
+	if fromInbound {
+		deleted = cl.State.Inflight.deleteInbound(pk.PacketID)
+	} else {
+		deleted = cl.State.Inflight.Delete(pk.PacketID)
+	}
+	if deleted { // [MQTT-4.3.3-12]
 		atomic.AddInt64(&s.Info.Inflight, -1)
 		s.hooks.OnQosComplete(cl, pk)
 	}
@@ -1241,7 +1323,9 @@ func (s *Server) processPubcomp(cl *Client, pk packets.Packet) error {
 func (s *Server) processSubscribe(cl *Client, pk packets.Packet) error {
 	pk = s.hooks.OnSubscribe(cl, pk)
 	code := packets.CodeSuccess
-	if _, ok := cl.State.Inflight.Get(pk.PacketID); ok {
+	if _, ok := cl.State.Inflight.getInbound(pk.PacketID); ok {
+		code = packets.ErrPacketIdentifierInUse
+	} else if pki, ok := cl.State.Inflight.Get(pk.PacketID); ok && pki.FixedHeader.Type == packets.Pubrec {
 		code = packets.ErrPacketIdentifierInUse
 	}
 
@@ -1315,7 +1399,9 @@ func (s *Server) processSubscribe(cl *Client, pk packets.Packet) error {
 // processUnsubscribe processes an unsubscribe packet.
 func (s *Server) processUnsubscribe(cl *Client, pk packets.Packet) error {
 	code := packets.CodeSuccess
-	if _, ok := cl.State.Inflight.Get(pk.PacketID); ok {
+	if _, ok := cl.State.Inflight.getInbound(pk.PacketID); ok {
+		code = packets.ErrPacketIdentifierInUse
+	} else if pki, ok := cl.State.Inflight.Get(pk.PacketID); ok && pki.FixedHeader.Type == packets.Pubrec {
 		code = packets.ErrPacketIdentifierInUse
 	}
 
@@ -1402,6 +1488,12 @@ func (s *Server) processDisconnect(cl *Client, pk packets.Packet) error {
 
 	if pk.ReasonCode == packets.CodeDisconnectWillMessage.Code { // [MQTT-3.1.2.5] Non-normative comment
 		return packets.CodeDisconnectWillMessage
+	}
+
+	// Only Normal Disconnection (0x00) discards the Will Message ([MQTT-3.14.4-3] [MQTT-3.1.2-10]).
+	// Any non-0x00 reason code returns a wrapped error so attachClient publishes LWT without echoing a DISCONNECT back.
+	if pk.ReasonCode != packets.CodeDisconnect.Code {
+		return fmt.Errorf("disconnect reason 0x%02x: %w", pk.ReasonCode, packets.CodeDisconnectWillMessage)
 	}
 
 	s.loop.willDelayed.Delete(cl.ID) // [MQTT-3.1.3-9] [MQTT-3.1.2-8]
@@ -1494,13 +1586,22 @@ func (s *Server) publishSysTopics() {
 
 // Close attempts to gracefully shut down the server, all listeners, clients, and stores.
 func (s *Server) Close() error {
-	close(s.done)
-	s.Log.Info("gracefully stopping server")
-	s.Listeners.CloseAll(s.closeListenerClients)
-	s.hooks.OnStopped()
-	s.hooks.Stop()
+	s.doneOnce.Do(func() {
+		s.Log.Info("gracefully stopping server")
+		s.Listeners.CloseListeners(s.closeListenerClients)
+		close(s.done)
+		s.loop.sysTopics.Stop()
+		s.loop.clientExpiry.Stop()
+		s.loop.inflightExpiry.Stop()
+		s.loop.retainedExpiry.Stop()
+		s.loop.willDelaySend.Stop()
+		s.Listeners.ClientsWg.Wait()
+		s.loopWg.Wait()
+		s.hooks.OnStopped()
+		s.hooks.Stop()
 
-	s.Log.Info("mochi mqtt server stopped")
+		s.Log.Info("mochi mqtt server stopped")
+	})
 	return nil
 }
 
@@ -1520,26 +1621,39 @@ func (s *Server) sendLWT(cl *Client) {
 
 	modifiedLWT := s.hooks.OnWill(cl, cl.Properties.Will)
 
+	now := time.Now().Unix()
 	pk := packets.Packet{
 		FixedHeader: packets.FixedHeader{
 			Type:   packets.Publish,
 			Retain: modifiedLWT.Retain, // [MQTT-3.1.2-14] [MQTT-3.1.2-15]
 			Qos:    modifiedLWT.Qos,
 		},
-		TopicName: modifiedLWT.TopicName,
-		Payload:   modifiedLWT.Payload,
+		ProtocolVersion: cl.Properties.ProtocolVersion,
+		TopicName:       modifiedLWT.TopicName,
+		Payload:         modifiedLWT.Payload,
 		Properties: packets.Properties{
-			User: modifiedLWT.User,
+			User:                  modifiedLWT.User,
+			ContentType:           modifiedLWT.ContentType,
+			ResponseTopic:         modifiedLWT.ResponseTopic,
+			CorrelationData:       modifiedLWT.CorrelationData,
+			MessageExpiryInterval: modifiedLWT.MessageExpiryInterval,
+			PayloadFormat:         modifiedLWT.PayloadFormat,
+			PayloadFormatFlag:     modifiedLWT.PayloadFormatFlag,
 		},
 		Origin:  cl.ID,
-		Created: time.Now().Unix(),
+		Created: now,
 	}
 
 	if cl.Properties.Will.WillDelayInterval > 0 {
 		pk.Connect.WillProperties.WillDelayInterval = cl.Properties.Will.WillDelayInterval
-		pk.Expiry = time.Now().Unix() + int64(pk.Connect.WillProperties.WillDelayInterval)
+		pk.Expiry = now + int64(pk.Connect.WillProperties.WillDelayInterval)
 		s.loop.willDelayed.Add(cl.ID, pk)
 		return
+	}
+
+	if expiry := minimum(s.Options.Capabilities.MaximumMessageExpiryInterval,
+		int64(pk.Properties.MessageExpiryInterval)); expiry > 0 {
+		pk.Expiry = pk.Created + expiry
 	}
 
 	if pk.FixedHeader.Retain {
@@ -1680,7 +1794,12 @@ func (s *Server) loadClients(v []storage.Client) {
 func (s *Server) loadInflight(v []storage.Message) {
 	for _, msg := range v {
 		if client, ok := s.Clients.Get(msg.Client); ok {
-			client.State.Inflight.Set(msg.ToPacket())
+			pk := msg.ToPacket()
+			if pk.FixedHeader.Type == packets.Pubrec || pk.FixedHeader.Type == packets.Pubcomp || pk.FixedHeader.Type == packets.Puback {
+				client.State.Inflight.setInbound(pk)
+			} else {
+				client.State.Inflight.Set(pk)
+			}
 		}
 	}
 }
@@ -1707,8 +1826,16 @@ func (s *Server) clearExpiredClients(dt int64) {
 		}
 
 		if disconnected+int64(expire) < dt {
-			s.hooks.OnClientExpired(client)
-			s.Clients.Delete(id) // [MQTT-4.1.0-2]
+			client.State.teardownMu.Lock()
+			if !client.IsTakenOver() {
+				if cur, ok := s.Clients.Get(id); ok && cur == client {
+					client.ClearInflights()
+					s.UnsubscribeClient(client)
+					s.hooks.OnClientExpired(client)
+					s.Clients.deleteIf(id, client) // [MQTT-4.1.0-2]
+				}
+			}
+			client.State.teardownMu.Unlock()
 		}
 	}
 }
@@ -1745,6 +1872,13 @@ func (s *Server) clearExpiredInflights(now int64) {
 func (s *Server) sendDelayedLWT(dt int64) {
 	for id, pk := range s.loop.willDelayed.GetAll() {
 		if dt > pk.Expiry {
+			pk.Created = dt
+			pk.Expiry = 0
+			if expiry := minimum(s.Options.Capabilities.MaximumMessageExpiryInterval,
+				int64(pk.Properties.MessageExpiryInterval)); expiry > 0 {
+				pk.Expiry = pk.Created + expiry
+			}
+
 			s.publishToSubscribers(pk) // [MQTT-3.1.2-8]
 			if cl, ok := s.Clients.Get(id); ok {
 				if pk.FixedHeader.Retain {

@@ -1,31 +1,64 @@
 name: build
 
-on: [push, pull_request]
+on: [push, pull_request, workflow_dispatch]
 
 jobs:
   build:
+    name: Vet & Race Tests / Go ${{ matrix.go-version }}
+    strategy:
+      fail-fast: false
+      matrix:
+        go-version: ['1.23', '1.24', '1.25']
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v7
       - name: Set up Go
-        uses: actions/setup-go@v3
+        uses: actions/setup-go@v7
         with:
-          go-version: 1.21
+          go-version: ${{ matrix.go-version }}
       - name: Vet
         run: go vet ./...
-      - name: Test
-        run: go test -race ./... && echo true
+      - name: Test with Race Detector
+        run: go test -race -count=1 ./...
+
+  fuzz:
+    name: Native Go Fuzz Smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: '1.25'
+      - name: Fuzz packet decoders
+        run: go test -fuzz=FuzzPacketDecode -fuzztime=10s ./packets
+      - name: Fuzz topic filters
+        run: go test -fuzz=FuzzTopicFilter -fuzztime=10s .
+
+  vulncheck:
+    name: Vulnerability Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: '1.25'
+      - name: Advisory govulncheck
+        continue-on-error: true
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
   coverage:
     name: Test with Coverage
+    if: github.repository == 'mochi-mqtt/server'
     runs-on: ubuntu-latest
     steps:
       - name: Set up Go
-        uses: actions/setup-go@v3
+        uses: actions/setup-go@v7
         with:
-          go-version: '1.21'
+          go-version: '1.25'
       - name: Check out code
-        uses: actions/checkout@v3
+        uses: actions/checkout@v7
       - name: Install dependencies
         run: |
           go mod download
@@ -45,7 +78,7 @@ jobs:
     needs: build
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
       - name: Docker meta
         id: meta
         uses: docker/metadata-action@v5

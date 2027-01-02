@@ -41,6 +41,9 @@ type Listener interface {
 // Listeners contains the network listeners for the broker.
 type Listeners struct {
 	ClientsWg sync.WaitGroup      // a waitgroup that waits for all clients in all listeners to finish.
+	serveWg   sync.WaitGroup      // waits for all listener Serve goroutines to exit during CloseAll
+	closingMu sync.RWMutex        // synchronizes TryAddClient with CloseAll to avoid ClientsWg Add/Wait races
+	closed    bool                // true once CloseAll has started
 	internal  map[string]Listener // a map of active listeners.
 	sync.RWMutex
 }
@@ -81,13 +84,29 @@ func (l *Listeners) Delete(id string) {
 	delete(l.internal, id)
 }
 
+// TryAddClient atomically increments ClientsWg unless CloseAll has already started.
+func (l *Listeners) TryAddClient() bool {
+	l.closingMu.RLock()
+	defer l.closingMu.RUnlock()
+	if l.closed {
+		return false
+	}
+	l.ClientsWg.Add(1)
+	return true
+}
+
 // Serve starts a listener serving from the internal map.
 func (l *Listeners) Serve(id string, establisher EstablishFn) {
 	l.RLock()
-	defer l.RUnlock()
 	listener := l.internal[id]
+	l.RUnlock()
+	if listener == nil {
+		return
+	}
 
+	l.serveWg.Add(1)
 	go func(e EstablishFn) {
+		defer l.serveWg.Done()
 		listener.Serve(e)
 	}(establisher)
 }
@@ -117,8 +136,13 @@ func (l *Listeners) Close(id string, closer CloseFn) {
 	}
 }
 
-// CloseAll iterates and closes all registered listeners.
-func (l *Listeners) CloseAll(closer CloseFn) {
+// CloseListeners stops accepting new connections, closes every registered listener,
+// waits for listener Serve goroutines to exit, and invokes closer for each listener.
+func (l *Listeners) CloseListeners(closer CloseFn) {
+	l.closingMu.Lock()
+	l.closed = true
+	l.closingMu.Unlock()
+
 	l.RLock()
 	i := 0
 	ids := make([]string, len(l.internal))
@@ -131,5 +155,16 @@ func (l *Listeners) CloseAll(closer CloseFn) {
 	for _, id := range ids {
 		l.Close(id, closer)
 	}
+	l.serveWg.Wait()
+	if closer != nil {
+		for _, id := range ids {
+			closer(id)
+		}
+	}
+}
+
+// CloseAll iterates and closes all registered listeners.
+func (l *Listeners) CloseAll(closer CloseFn) {
+	l.CloseListeners(closer)
 	l.ClientsWg.Wait()
 }

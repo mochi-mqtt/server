@@ -59,15 +59,21 @@ type ClientProperties struct {
 	RequestResponseInfo       byte                   `json:"requestResponseInfo,omitempty"`
 }
 
-// ClientWill contains a will message for a client, and limited mqtt v5 properties.
+// ClientWill contains a will message for a client, and mqtt v5 will properties.
 type ClientWill struct {
-	Payload           []byte                 `json:"payload,omitempty"`
-	User              []packets.UserProperty `json:"user,omitempty"`
-	TopicName         string                 `json:"topicName,omitempty"`
-	Flag              uint32                 `json:"flag,omitempty"`
-	WillDelayInterval uint32                 `json:"willDelayInterval,omitempty"`
-	Qos               byte                   `json:"qos,omitempty"`
-	Retain            bool                   `json:"retain,omitempty"`
+	Payload               []byte                 `json:"payload,omitempty"`
+	User                  []packets.UserProperty `json:"user,omitempty"`
+	TopicName             string                 `json:"topicName,omitempty"`
+	Flag                  uint32                 `json:"flag,omitempty"`
+	WillDelayInterval     uint32                 `json:"willDelayInterval,omitempty"`
+	Qos                   byte                   `json:"qos,omitempty"`
+	Retain                bool                   `json:"retain,omitempty"`
+	ContentType           string                 `json:"contentType,omitempty"`
+	ResponseTopic         string                 `json:"responseTopic,omitempty"`
+	CorrelationData       []byte                 `json:"correlationData,omitempty"`
+	MessageExpiryInterval uint32                 `json:"messageExpiryInterval,omitempty"`
+	PayloadFormat         byte                   `json:"payloadFormat,omitempty"`
+	PayloadFormatFlag     bool                   `json:"payloadFormatFlag,omitempty"`
 }
 
 // MarshalBinary encodes the values into a json string.
