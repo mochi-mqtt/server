@@ -380,7 +380,9 @@ func (p *Properties) Decode(pkt byte, b *bytes.Buffer) (n int, err error) {
 
 	bt := b.Bytes()
 	var k byte
-	for offset := 0; offset < n; {
+	var seen uint64
+	var offset int
+	for offset = 0; offset < n; {
 		k, offset, err = decodeByte(bt, offset)
 		if err != nil {
 			return n + bu, err
@@ -390,9 +392,22 @@ func (p *Properties) Decode(pkt byte, b *bytes.Buffer) (n int, err error) {
 			return n + bu, fmt.Errorf("property type %v not valid for packet type %v: %w", k, pkt, ErrProtocolViolationUnsupportedProperty)
 		}
 
+		if k != PropUser && !(k == PropSubscriptionIdentifier && (pkt == Publish || pkt == Reserved)) {
+			if k < 64 {
+				bit := uint64(1) << k
+				if seen&bit != 0 {
+					return n + bu, fmt.Errorf("duplicate property type %v: %w", k, ErrProtocolViolation)
+				}
+				seen |= bit
+			}
+		}
+
 		switch k {
 		case PropPayloadFormat:
 			p.PayloadFormat, offset, err = decodeByte(bt, offset)
+			if err == nil && p.PayloadFormat > 1 {
+				return n + bu, fmt.Errorf("invalid payload format indicator %v: %w", p.PayloadFormat, ErrProtocolViolation)
+			}
 			p.PayloadFormatFlag = true
 		case PropMessageExpiryInterval:
 			p.MessageExpiryInterval, offset, err = decodeUint32(bt, offset)
@@ -407,12 +422,12 @@ func (p *Properties) Decode(pkt byte, b *bytes.Buffer) (n int, err error) {
 				p.SubscriptionIdentifier = []int{}
 			}
 
-			n, bu, err := DecodeLength(bytes.NewBuffer(bt[offset:]))
-			if err != nil {
-				return n + bu, err
+			subID, subLen, subErr := DecodeLength(bytes.NewBuffer(bt[offset:]))
+			if subErr != nil {
+				return n + bu, subErr
 			}
-			p.SubscriptionIdentifier = append(p.SubscriptionIdentifier, n)
-			offset += bu
+			p.SubscriptionIdentifier = append(p.SubscriptionIdentifier, subID)
+			offset += subLen
 		case PropSessionExpiryInterval:
 			p.SessionExpiryInterval, offset, err = decodeUint32(bt, offset)
 			p.SessionExpiryIntervalFlag = true
@@ -427,11 +442,17 @@ func (p *Properties) Decode(pkt byte, b *bytes.Buffer) (n int, err error) {
 			p.AuthenticationData, offset, err = decodeBytes(bt, offset)
 		case PropRequestProblemInfo:
 			p.RequestProblemInfo, offset, err = decodeByte(bt, offset)
+			if err == nil && p.RequestProblemInfo > 1 {
+				return n + bu, fmt.Errorf("invalid request problem info %v: %w", p.RequestProblemInfo, ErrProtocolViolation)
+			}
 			p.RequestProblemInfoFlag = true
 		case PropWillDelayInterval:
 			p.WillDelayInterval, offset, err = decodeUint32(bt, offset)
 		case PropRequestResponseInfo:
 			p.RequestResponseInfo, offset, err = decodeByte(bt, offset)
+			if err == nil && p.RequestResponseInfo > 1 {
+				return n + bu, fmt.Errorf("invalid request response info %v: %w", p.RequestResponseInfo, ErrProtocolViolation)
+			}
 		case PropResponseInfo:
 			p.ResponseInfo, offset, err = decodeString(bt, offset)
 		case PropServerReference:
@@ -452,13 +473,13 @@ func (p *Properties) Decode(pkt byte, b *bytes.Buffer) (n int, err error) {
 			p.RetainAvailable, offset, err = decodeByte(bt, offset)
 			p.RetainAvailableFlag = true
 		case PropUser:
-			var k, v string
-			k, offset, err = decodeString(bt, offset)
+			var uk, uv string
+			uk, offset, err = decodeString(bt, offset)
 			if err != nil {
 				return n + bu, err
 			}
-			v, offset, err = decodeString(bt, offset)
-			p.User = append(p.User, UserProperty{Key: k, Val: v})
+			uv, offset, err = decodeString(bt, offset)
+			p.User = append(p.User, UserProperty{Key: uk, Val: uv})
 		case PropMaximumPacketSize:
 			p.MaximumPacketSize, offset, err = decodeUint32(bt, offset)
 		case PropWildcardSubAvailable:
@@ -475,6 +496,10 @@ func (p *Properties) Decode(pkt byte, b *bytes.Buffer) (n int, err error) {
 		if err != nil {
 			return n + bu, err
 		}
+	}
+
+	if offset > n {
+		return n + bu, ErrMalformedProperties
 	}
 
 	return n + bu, nil
